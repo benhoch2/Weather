@@ -71,6 +71,20 @@
   .badge.missing { background: var(--surface-2); color: var(--text-3); }
   .badge.pulse { animation: pulse .9s ease-out 1; }
   @keyframes pulse { 0% { transform: scale(1.35); box-shadow: 0 0 0 0 var(--accent-soft); } 100% { transform: scale(1); box-shadow: 0 0 0 14px transparent; } }
+  /* "you are here": a dark dot with a soft halo, so it never looks like the blue forecast pin */
+  .me { position: relative; width: 16px; height: 16px; }
+  .me::before { content: ""; position: absolute; inset: -9px; border-radius: 50%; background: var(--text); opacity: .16;
+                animation: me-halo 2.4s ease-out infinite; }
+  .me::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--text);
+               border: 3px solid var(--surface); box-shadow: 0 0 0 1px rgba(0,0,0,.35); }
+  @keyframes me-halo { 0% { transform: scale(.5); opacity: .3; } 100% { transform: scale(1.4); opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .me::before { animation: none; } }
+  .me-acc { stroke: var(--text); fill: var(--text); }
+  .leaflet-bar a.locate { display: flex; align-items: center; justify-content: center; color: var(--text); }
+  .leaflet-bar a.locate svg { width: 18px; height: 18px; }
+  .leaflet-bar a.locate.on { color: var(--accent); }
+  .leaflet-bar a.locate.busy svg { animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
   .pin { width: 14px; height: 14px; border-radius: 50%; background: var(--accent); border: 3px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.35); }
 
   /* player + timeline */
@@ -376,10 +390,68 @@ $("pt-form").onsubmit = e => {
 };
 $("pt-geo").onclick = () => {
   if (!navigator.geolocation) return showPtError("Location isn't available in this browser.");
-  navigator.geolocation.getCurrentPosition(p => setPoint(p.coords.latitude, p.coords.longitude, true),
+  navigator.geolocation.getCurrentPosition(p => { setPoint(p.coords.latitude, p.coords.longitude, true); showMe(p); },
                                            () => showPtError("Couldn't get your location (permission denied?)."));
 };
 map.on("click", e => setPoint(e.latlng.lat, e.latlng.lng));
+
+// ── my location: a "you are here" mark + a button that zooms to it ──
+const me = {marker: null, circle: null, watch: null, pos: null, btn: null};
+const meIcon = L.divIcon({className: "", html: '<div class="me"></div>', iconSize: [16, 16], iconAnchor: [8, 8]});
+const ME_ZOOM = 10;
+function showMe(p) {
+  const ll = [p.coords.latitude, p.coords.longitude], acc = Math.round(p.coords.accuracy || 0);
+  me.pos = ll;
+  if (!me.marker) {
+    me.marker = L.marker(ll, {icon: meIcon, keyboard: false, interactive: true, zIndexOffset: 1000}).addTo(map)
+      .bindTooltip("You are here", {direction: "top", offset: [0, -10]});
+    me.circle = L.circle(ll, {radius: 1, weight: 1, color: "currentColor", opacity: .35, fillOpacity: .06,
+                              interactive: false, className: "me-acc"}).addTo(map);
+  }
+  me.marker.setLatLng(ll).setTooltipContent(`You are here${acc ? ` (±${acc < 1000 ? acc + " m" : (acc / 1000).toFixed(1) + " km"})` : ""}`);
+  me.circle.setLatLng(ll).setRadius(acc && acc < 5000 ? acc : 0);
+  me.btn && me.btn.classList.add("on");
+}
+function locateMe({zoom = true, quiet = false} = {}) {
+  if (!navigator.geolocation) { if (!quiet) showPtError("Location isn't available in this browser."); return; }
+  if (me.pos && zoom) map.setView(me.pos, Math.max(map.getZoom(), ME_ZOOM));
+  if (me.watch !== null) return;                       // already tracking: just zoom
+  me.btn && me.btn.classList.add("busy");
+  let first = true;
+  me.watch = navigator.geolocation.watchPosition(p => {
+    showMe(p);
+    if (first) {
+      first = false;
+      me.btn && me.btn.classList.remove("busy");
+      store.set("rn-me", true);                          // show the mark again on the next visit
+      if (zoom) map.setView(me.pos, Math.max(map.getZoom(), ME_ZOOM));
+    }
+  }, err => {
+    me.btn && me.btn.classList.remove("busy", "on");
+    navigator.geolocation.clearWatch(me.watch); me.watch = null;
+    if (err.code === err.PERMISSION_DENIED) store.set("rn-me", false);
+    if (!quiet) showPtError(err.code === err.PERMISSION_DENIED
+      ? "Location permission is off for this site - allow it in the browser to see yourself on the map."
+      : "Couldn't get your location right now.");
+  }, {enableHighAccuracy: true, maximumAge: 60000, timeout: 20000});
+}
+const Locate = L.Control.extend({onAdd() {
+  const bar = L.DomUtil.create("div", "leaflet-bar leaflet-control");
+  const a = L.DomUtil.create("a", "locate", bar);
+  a.href = "#"; a.title = "Show my location"; a.setAttribute("role", "button"); a.setAttribute("aria-label", "Show my location");
+  a.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">' +
+    '<circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="8"/></svg>';
+  L.DomEvent.disableClickPropagation(bar);
+  L.DomEvent.on(a, "click", e => { L.DomEvent.preventDefault(e); locateMe(); });
+  me.btn = a;
+  return bar;
+}});
+new Locate({position: "topleft"}).addTo(map);
+// Returning visitor who already allowed location: show the mark without asking again or moving the map.
+if (store.get("rn-me") && navigator.permissions) {
+  navigator.permissions.query({name: "geolocation"}).then(r => { if (r.state === "granted") locateMe({zoom: false, quiet: true}); })
+    .catch(() => {});
+}
 
 const intensity = mm => mm < 1 ? "light" : mm < 4 ? "moderate" : mm < 16 ? "heavy" : "very heavy";
 function summarize(d) {

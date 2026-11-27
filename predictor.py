@@ -29,7 +29,7 @@ from baselines import optical_flow, persistence
 from common import local_str, read_json, setup_logging, write_json
 from ims_source import colorize
 from metrics import Scores
-from forecaster import current_model_path, load_forecaster
+from forecaster import current_model_path, load_forecaster, self_test
 from radar_store import FrameCache, RadarStore
 
 log = logging.getLogger("predictor")
@@ -70,6 +70,7 @@ class Predictor:
         self.model = None      # a forecaster with .predict(inputs_mm) -> mm
         self.model_name = None
         self.model_mtime = None
+        self.model_fault: str | None = None   # self-test failure: don't publish its forecasts
         self.last_t0 = self._latest_prediction()
         self.state, self.detail = "starting", None
 
@@ -90,7 +91,11 @@ class Predictor:
             return self.model is not None
         self.model, self.model_name, self.model_mtime = model, path.stem, mtime
         self.dev = model.device
-        log.info("Loaded model %s on %s", path.name, self.dev)
+        self.model_fault = self_test(model, grid)
+        if self.model_fault:
+            log.error("Model %s FAILED its self-test - not forecasting with it: %s", path.name, self.model_fault)
+        else:
+            log.info("Loaded model %s on %s (self-test passed)", path.name, self.dev)
         return True
 
     # ── forecasting ──────────────────────────────────────────────────────────
@@ -195,7 +200,9 @@ class Predictor:
                 log.error("No trained model found (%s). Run train.py first.", config.CURRENT_MODEL_FILE)
                 sys.exit(config.EXIT_NO_MODEL)
             latest = self.store.latest_time()
-            if latest and latest > self.last_t0:
+            if self.model_fault:
+                self.state, self.detail = "error", f"model self-test failed: {self.model_fault}"
+            elif latest and latest > self.last_t0:
                 try:
                     self.predict(latest)
                 except Exception as e:

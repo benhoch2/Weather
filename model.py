@@ -49,7 +49,6 @@ class UNet(nn.Module):
             self.up.append(nn.ConvTranspose2d(c_deep, c_skip, 2, stride=2))
             self.dec.append(_block(c_skip * 2, c_skip, norm))
         self.head = nn.Conv2d(chans[0], n_out, 1)
-        self.const_coords: torch.Tensor | None = None   # set for ONNX export (no runtime linspace)
 
     @staticmethod
     def _coords(x: torch.Tensor) -> torch.Tensor:
@@ -59,8 +58,10 @@ class UNet(nn.Module):
         return torch.cat([yy, xx], dim=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        coords = self.const_coords if self.const_coords is not None else self._coords(x)
-        x = torch.cat([x, coords], dim=1)
+        return self.body(torch.cat([x, self._coords(x)], dim=1))
+
+    def body(self, x: torch.Tensor) -> torch.Tensor:
+        """The network proper: input already has the 2 coordinate channels appended."""
         skips = []
         for i, enc in enumerate(self.enc):
             x = enc(x)
@@ -111,16 +112,31 @@ import forecaster  # noqa: E402  (torch-free model lookup, shared with the Pi)
 current_model_path = forecaster.current_model_path
 
 
+class _WithCoordsInput(nn.Module):
+    """Export wrapper: the coordinate channels arrive as part of the input.
+
+    Baking them in as a constant + Concat breaks on OpenCV 4.10 (benh-pi): it
+    drops the radar channels and the model sees an empty radar.  The runner
+    (forecaster.OnnxForecaster) appends forecaster.coord_channels() instead.
+    """
+
+    def __init__(self, net: UNet):
+        super().__init__()
+        self.net = net
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net.body(x)
+
+
 def export_onnx(model: UNet, path: Path, grid: int = config.GRID) -> Path:
-    """Export for OpenCV DNN / ONNX Runtime: fixed 1x12xGxG input in log1p(mm/h), output the same."""
+    """Export for OpenCV DNN: input 1 x (n_in + 2) x G x G = log1p(mm/h) frames + coords, output log1p(mm/h)."""
     path = Path(path)
     net = UNet(**model.hparams)
     net.load_state_dict({k: v.detach().cpu() for k, v in model.state_dict().items()})
     net.eval()
-    x = torch.zeros(1, net.hparams["n_in"], grid, grid)
-    net.const_coords = UNet._coords(x)
+    x = torch.zeros(1, net.hparams["n_in"] + 2, grid, grid)
     with torch.no_grad():
-        torch.onnx.export(net, (x,), str(path), input_names=["x"], output_names=["y"],
+        torch.onnx.export(_WithCoordsInput(net), (x,), str(path), input_names=["x"], output_names=["y"],
                           opset_version=13, dynamo=False, do_constant_folding=True)
     return path
 
