@@ -26,7 +26,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now rain
 ```
 
 From the PC: `.venv\Scripts\python.exe push_model.py` copies the Pi model (`models/pi_current.json`) over. The
-Pi's predictor picks it up within 30 seconds and self-tests it. The service keeps forecasts for 7 days (SD card), uses about 255 MB of RAM, and runs
+Pi's predictor picks it up within 30 seconds and self-tests it. The service keeps rainy forecasts for a year and dry ones for 7 days (~30 KB each; "Forecast vs
+actual" can replay any of them), uses about 255 MB of RAM, and runs
 at lower priority than the other apps.
 
 Code updates use the `deploy` skill (`.claude/deploy.json`): `git pull` + `systemctl restart rain`.

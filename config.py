@@ -60,5 +60,7 @@ VIEWER_HOST = os.environ.get("WEATHER_RADAR_VIEWER_HOST", "127.0.0.1")
 VIEWER_PORT = int(os.environ.get("WEATHER_RADAR_VIEWER_PORT", 5050))
 FETCH_INTERVAL = 120        # seconds between IMS list polls
 GAP_FILL_HOURS = 48         # how far back the live fetcher repairs gaps
-PREDICTION_RETENTION_DAYS = int(os.environ.get("WEATHER_PREDICTION_RETENTION_DAYS", 30))
+PREDICTION_RETENTION_DAYS = int(os.environ.get("WEATHER_PREDICTION_RETENTION_DAYS", 30))   # dry forecasts
+RAINY_RETENTION_DAYS = int(os.environ.get("WEATHER_RAINY_RETENTION_DAYS", 365))   # forecasts with rain in them
+KEEP_RAIN_PX = 20           # grid cells >= 0.5 mm/h (~100 km²), forecast or observed, to count as rainy
 EXIT_NO_MODEL = 3           # predictor exit code: no trained model -> don't restart

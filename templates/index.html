@@ -153,6 +153,9 @@
            width: min(1180px, calc(100vw - 24px)); max-height: calc(100vh - 24px); padding: 14px; }
   dialog::backdrop { background: rgba(0,0,0,.5); }
   dialog .cmp-map { height: min(56vh, 520px); }
+  .cmp-rainy { display: inline-flex; align-items: center; gap: 5px; color: var(--text-2); cursor: pointer; white-space: nowrap; }
+  .cmp-rainy input { accent-color: var(--accent); margin: 0; }
+  #cmp-day, #cmp-pick { max-width: 100%; }
   .cmp-col-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; font-size: 13px; }
   footer { margin: 18px 0 8px; font-size: 12px; color: var(--text-3); }
 </style>
@@ -238,9 +241,11 @@
 <dialog id="cmp" aria-labelledby="cmp-title">
   <div class="card-head">
     <h2 id="cmp-title">Forecast vs actual</h2>
+    <select id="cmp-day" aria-label="Day"></select>
     <button id="cmp-prev" aria-label="Earlier forecast">◀</button>
     <select id="cmp-pick" aria-label="Forecast start time"></select>
     <button id="cmp-next" aria-label="Later forecast">▶</button>
+    <label class="cmp-rainy small"><input type="checkbox" id="cmp-rainy" checked> Rainy only</label>
     <button id="cmp-close">Close</button>
   </div>
   <div class="grid2">
@@ -647,7 +652,7 @@ $("days").onchange = loadAccuracy;
 $("thr").onchange = () => { drawChart(); drawTable(); };
 
 // ── side-by-side comparison: forecast vs actual, synced maps + playback ──
-const cmp = {timer: null, data: null, list: []};
+const cmp = {timer: null, data: null, list: [], days: [], day: null, rainyOnly: true};
 function ensureCmpMaps() {
   if (cmp.a) return;
   cmp.a = makeMap("cmp-fc"); cmp.b = makeMap("cmp-obs");
@@ -680,6 +685,34 @@ function cmpStep() {
 }
 $("cmp-play").onclick = () => { if (cmp.timer) return cmpStop(); $("cmp-play").textContent = "❚❚ Pause"; cmp.timer = setTimeout(cmpStep, 50); };
 $("cmp-slider").oninput = e => { cmpStop(); cmpShow(+e.target.value); };
+const DAY_FMT = new Intl.DateTimeFormat(undefined, {weekday: "short", day: "numeric", month: "short", timeZone: "UTC"});
+const dayLabel = d => DAY_FMT.format(new Date(d.date + "T12:00:00Z"));
+const scoreText = r => !r.verified ? "waiting for actual" : r.mean_csi !== null && r.mean_csi !== undefined
+  ? "CSI " + fmt(r.mean_csi, 2) : (r.rainy ? "rain forecast, none seen" : "dry");
+// Days newest first, forecasts within a day newest first (as the API returns them).
+const cmpDays = () => cmp.rainyOnly ? cmp.days.filter(d => d.rainy) : cmp.days;
+function fillDays() {
+  const days = cmpDays();
+  $("cmp-day").innerHTML = days.map(d => `<option value="${d.date}">${dayLabel(d)} · ${
+    d.rainy ? d.rainy + " rainy" : "dry"}</option>`).join("");
+  $("cmp-day").value = cmp.day;
+}
+async function loadDay(day, pick) {
+  cmp.day = day;
+  cmp.list = await getJSON(`/api/forecasts?date=${day}${cmp.rainyOnly ? "&rainy=1" : ""}`);
+  if (pick && !cmp.list.some(r => r.t0 === pick) && cmp.rainyOnly) {   // asked for a dry one: show everything
+    cmp.rainyOnly = false; $("cmp-rainy").checked = false;
+    cmp.list = await getJSON(`/api/forecasts?date=${day}`);
+  }
+  fillDays();
+  $("cmp-pick").innerHTML = cmp.list.map(r => `<option value="${r.t0}">${r.local.slice(11)} · ${scoreText(r)}</option>`).join("");
+  if (pick === "oldest") pick = cmp.list.length ? cmp.list[cmp.list.length - 1].t0 : null;
+  if (!pick) {   // the newest fully observed one, else the newest
+    const full = cmp.list.find(r => r.verified && r.valid_leads === 12);
+    pick = (full || cmp.list[0] || {}).t0;
+  }
+  if (pick) await cmpLoad(pick);
+}
 async function cmpLoad(t0) {
   cmpStop();
   cmp.data = await getJSON(`/api/prediction/${t0}`);
@@ -688,30 +721,47 @@ async function cmpLoad(t0) {
   $("cmp-pick").value = String(t0);
   $("cmp-made").textContent = `made ${cmp.data.t0_local.slice(11)} from the hour before`;
   $("cmp-slider").value = 0; cmpShow(0);
-  const idx = cmp.list.findIndex(r => r.t0 === t0);
-  $("cmp-next").disabled = idx <= 0; $("cmp-prev").disabled = idx < 0 || idx >= cmp.list.length - 1;
+  const days = cmpDays(), di = days.findIndex(d => d.date === cmp.day), i = cmp.list.findIndex(r => r.t0 === t0);
+  $("cmp-prev").disabled = i === cmp.list.length - 1 && di === days.length - 1;
+  $("cmp-next").disabled = i === 0 && di <= 0;
+}
+async function cmpStepForecast(dir) {          // dir -1 = earlier, +1 = later; crosses into the next day
+  const i = cmp.list.findIndex(r => r.t0 === cmp.data.t0), j = i - dir;
+  if (j >= 0 && j < cmp.list.length) return cmpLoad(cmp.list[j].t0);
+  const days = cmpDays(), di = days.findIndex(d => d.date === cmp.day), dj = di - dir;
+  if (dj >= 0 && dj < days.length) await loadDay(days[dj].date, dir < 0 ? null : "oldest");
 }
 async function openCompare(t0) {
   stopPlay();
-  cmp.list = await getJSON("/api/forecasts?hours=48");
-  if (!cmp.list.length) { alert("No forecasts yet."); return; }
-  $("cmp-pick").innerHTML = cmp.list.map(r => `<option value="${r.t0}">${r.local.slice(5)} · ${
-    r.verified ? (r.mean_csi !== null && r.mean_csi !== undefined ? "CSI " + fmt(r.mean_csi, 2) : "dry") : "waiting for actual"}</option>`).join("");
-  // Default: the newest fully observed rainy forecast, else the best-covered one, else the newest.
-  const full = cmp.list.filter(r => r.verified && r.valid_leads === 12);
-  const covered = [...cmp.list].filter(r => r.verified).sort((a, b) => b.valid_leads - a.valid_leads);
-  t0 = t0 || (full.find(r => r.obs_rain_px) || full[0] || covered[0] || cmp.list[0]).t0;
+  cmp.days = await getJSON("/api/forecast-days");
+  if (!cmp.days.length) { alert("No forecasts yet."); return; }
+  let day;
+  if (t0) {
+    day = (await getJSON(`/api/prediction/${t0}`)).t0_local.slice(0, 10);
+  } else {
+    cmp.rainyOnly = $("cmp-rainy").checked;
+    if (cmp.rainyOnly && !cmp.days.some(d => d.rainy)) { cmp.rainyOnly = false; $("cmp-rainy").checked = false; }
+    day = cmpDays()[0].date;
+  }
+  cmp.rainyOnly = $("cmp-rainy").checked;
   $("cmp").showModal();
   ensureCmpMaps();
   setTimeout(() => { cmp.a.invalidateSize(); cmp.b.invalidateSize(); }, 50);
   if (point) cmp.pins.forEach(p => p.setLatLng([point.lat, point.lon]).addTo(p._mapRef));
-  await cmpLoad(t0);
+  await loadDay(day, t0);
   $("cmp-play").click();   // start playing straight away
 }
 $("cmp-open").onclick = () => openCompare();
+$("cmp-day").onchange = e => loadDay(e.target.value);
 $("cmp-pick").onchange = e => cmpLoad(+e.target.value);
-$("cmp-prev").onclick = () => { const i = cmp.list.findIndex(r => r.t0 === cmp.data.t0); if (i < cmp.list.length - 1) cmpLoad(cmp.list[i + 1].t0); };
-$("cmp-next").onclick = () => { const i = cmp.list.findIndex(r => r.t0 === cmp.data.t0); if (i > 0) cmpLoad(cmp.list[i - 1].t0); };
+$("cmp-prev").onclick = () => cmpStepForecast(-1);
+$("cmp-next").onclick = () => cmpStepForecast(1);
+$("cmp-rainy").onchange = e => {
+  cmp.rainyOnly = e.target.checked;
+  const days = cmpDays();
+  if (!days.length) { cmp.rainyOnly = false; e.target.checked = false; return alert("No rainy forecasts saved yet."); }
+  loadDay(days.some(d => d.date === cmp.day) ? cmp.day : days[0].date, cmp.rainyOnly ? null : cmp.data && cmp.data.t0);
+};
 $("cmp-close").onclick = () => $("cmp").close();
 $("cmp").addEventListener("close", cmpStop);
 

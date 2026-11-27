@@ -17,6 +17,7 @@ from flask import Flask, abort, render_template, request, send_from_directory
 
 import config
 from common import local_str, read_json, sanitize, write_json
+from forecast_files import is_rainy, load_forecast
 from geo import km_per_cell, latlon_to_cell
 from metrics import Scores
 from radar_store import FrameCache, RadarStore
@@ -129,25 +130,68 @@ def prediction(t0: int):
     return _json(payload)
 
 
+_index: dict[int, dict] = {}
+_index_lock = threading.Lock()
+
+
+def _index_entry(t0: int) -> dict | None:
+    folder = config.PRED_DIR / str(t0)
+    meta = read_json(folder / "meta.json")
+    if not meta:
+        return None                      # still being written
+    metrics = read_json(folder / "metrics.json")
+    model = (metrics or {}).get("scores", {}).get("model", {})
+    return {"t0": t0, "local": local_str(t0), "day": local_str(t0, "%Y-%m-%d"),
+            "verified": bool(metrics and not metrics.get("skipped")),
+            "mean_csi": model.get("mean_csi"),
+            "valid_leads": (metrics or {}).get("valid_leads", 0),
+            "obs_rain_px": (metrics or {}).get("obs_rain_px"),
+            "rainy": is_rainy(meta, metrics),
+            "final": metrics is not None}
+
+
+def _forecast_index() -> list[dict]:
+    """All saved forecasts, oldest first. Scored entries are cached (they don't change)."""
+    names = set()
+    if config.PRED_DIR.exists():
+        names = {int(p.name) for p in config.PRED_DIR.iterdir() if p.is_dir() and p.name.isdigit()}
+    with _index_lock:
+        for gone in set(_index) - names:
+            del _index[gone]
+        todo = [t for t in names if t not in _index or not _index[t]["final"]]
+    fresh = {t: e for t in todo if (e := _index_entry(t))}
+    with _index_lock:
+        _index.update(fresh)
+        return [_index[t] for t in sorted(_index)]
+
+
 @app.route("/api/forecasts")
 def forecasts():
-    """Forecasts of the last N hours (newest first), for the comparison picker."""
-    hours = min(max(int(request.args.get("hours", 24)), 1), 24 * 30)
-    cutoff = time.time() - hours * 3600
-    out = []
-    if config.PRED_DIR.exists():
-        for folder in config.PRED_DIR.iterdir():
-            if not (folder.is_dir() and folder.name.isdigit() and int(folder.name) >= cutoff):
-                continue
-            metrics = read_json(folder / "metrics.json")
-            model = (metrics or {}).get("scores", {}).get("model", {})
-            out.append({"t0": int(folder.name), "local": local_str(int(folder.name)),
-                        "verified": bool(metrics and not metrics.get("skipped")),
-                        "mean_csi": model.get("mean_csi"),
-                        "valid_leads": (metrics or {}).get("valid_leads", 0),
-                        "obs_rain_px": (metrics or {}).get("obs_rain_px")})
-    out.sort(key=lambda r: r["t0"], reverse=True)
-    return _json(out)
+    """Saved forecasts, newest first: ?date=YYYY-MM-DD (local day) or ?hours=N; &rainy=1 keeps rainy ones."""
+    entries = _forecast_index()
+    day = request.args.get("date")
+    if day:
+        entries = [e for e in entries if e["day"] == day]
+    else:
+        hours = min(max(int(request.args.get("hours", 24)), 1), 24 * 400)
+        cutoff = time.time() - hours * 3600
+        entries = [e for e in entries if e["t0"] >= cutoff]
+    if request.args.get("rainy") == "1":
+        entries = [e for e in entries if e["rainy"]]
+    return _json([{k: v for k, v in e.items() if k != "final"} for e in reversed(entries)])
+
+
+@app.route("/api/forecast-days")
+def forecast_days():
+    """Local days that have saved forecasts, newest first, with how many were rainy."""
+    days: dict[str, dict] = {}
+    for e in _forecast_index():
+        d = days.setdefault(e["day"], {"date": e["day"], "forecasts": 0, "rainy": 0, "best_csi": None})
+        d["forecasts"] += 1
+        d["rainy"] += e["rainy"]
+        if e["rainy"] and e["mean_csi"] is not None:
+            d["best_csi"] = max(d["best_csi"] or 0, e["mean_csi"])
+    return _json(sorted(days.values(), key=lambda d: d["date"], reverse=True))
 
 
 _pred_cache: dict[int, np.ndarray] = {}
@@ -159,9 +203,8 @@ def _forecast_field(t0: int) -> np.ndarray | None:
         if t0 in _pred_cache:
             return _pred_cache[t0]
     try:
-        with np.load(config.PRED_DIR / str(t0) / "pred.npz") as z:
-            arr = z["mm"].astype(np.float32)
-    except OSError:
+        arr = load_forecast(config.PRED_DIR / str(t0) / "pred.npz")
+    except (OSError, KeyError):
         return None
     with _pred_lock:
         _pred_cache[t0] = arr

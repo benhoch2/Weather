@@ -3,7 +3,8 @@
 * Watches the radar store; when a new frame arrives at time t0 it forecasts
   t0+5 ... t0+60 min from the 12 frames t0-55 ... t0 (one missing input may
   be filled from its neighbour).
-* Saves data/predictions/<t0>/: pred.npz (mm/h), lead_XX.png overlays, meta.json.
+* Saves data/predictions/<t0>/: pred.npz (uint8 codes, forecast_files.py), lead_XX.png overlays,
+  meta.json. Rainy forecasts are kept RAINY_RETENTION_DAYS, dry ones PREDICTION_RETENTION_DAYS.
 * Once the observations exist (or 90 min have passed) it scores the forecast,
   together with persistence and optical-flow baselines for the same t0, and
   appends the raw counts to data/predictions/ledger.jsonl (kept forever).
@@ -29,6 +30,7 @@ from baselines import optical_flow, persistence
 from common import local_str, read_json, setup_logging, write_json
 from ims_source import colorize
 from metrics import Scores
+from forecast_files import is_rainy, load_forecast, save_forecast
 from forecaster import current_model_path, load_forecaster, self_test
 from radar_store import FrameCache, RadarStore
 
@@ -71,6 +73,7 @@ class Predictor:
         self.model_name = None
         self.model_mtime = None
         self.model_fault: str | None = None   # self-test failure: don't publish its forecasts
+        self.kept: set[int] = set()            # old forecasts kept because they had rain
         self.last_t0 = self._latest_prediction()
         self.state, self.detail = "starting", None
 
@@ -118,7 +121,7 @@ class Predictor:
         pred = self.model.predict(inputs)
         out = config.PRED_DIR / str(t0)
         out.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(out / "pred.npz", mm=pred.astype(np.float16))
+        save_forecast(out / "pred.npz", pred)
         for k, field in enumerate(pred, 1):
             big = np.asarray(Image.fromarray(field.astype(np.float32), "F")
                              .resize((OVERLAY_SIZE, OVERLAY_SIZE), Image.Resampling.BILINEAR))
@@ -152,7 +155,7 @@ class Predictor:
         if not valid.any():
             write_json(folder / "metrics.json", {"skipped": True, "reason": "no observations"})
             return
-        pred = np.load(folder / "pred.npz")["mm"].astype(np.float32)
+        pred = load_forecast(folder / "pred.npz")
         obs = np.stack([self.frames.get(t) if v else np.zeros_like(pred[0]) for t, v in zip(targets, valid)])
         inputs, _ = gather_inputs(self.frames, t0)
         scores = {"model": Scores()}
@@ -175,10 +178,22 @@ class Predictor:
                  f"{scores['optflow'].mean_csi():.3f}" if "optflow" in scores else "n/a")
 
     def prune(self) -> None:
-        cutoff = time.time() - config.PREDICTION_RETENTION_DAYS * 86400
+        """Dry forecasts go after PREDICTION_RETENTION_DAYS, rainy ones after RAINY_RETENTION_DAYS."""
+        now = time.time()
+        dry_cutoff = now - config.PREDICTION_RETENTION_DAYS * 86400
+        rain_cutoff = now - config.RAINY_RETENTION_DAYS * 86400
         for folder in config.PRED_DIR.glob("[0-9]*"):
-            if folder.is_dir() and folder.name.isdigit() and int(folder.name) < cutoff:
-                shutil.rmtree(folder, ignore_errors=True)
+            if not (folder.is_dir() and folder.name.isdigit()):
+                continue
+            t0 = int(folder.name)
+            if t0 >= dry_cutoff:
+                continue
+            if t0 >= rain_cutoff and (t0 in self.kept or is_rainy(read_json(folder / "meta.json"),
+                                                                read_json(folder / "metrics.json"))):
+                self.kept.add(t0)           # remembered, so it isn't re-read every hour
+                continue
+            self.kept.discard(t0)
+            shutil.rmtree(folder, ignore_errors=True)
 
     def write_status(self, pending: int) -> None:
         cur = read_json(config.CURRENT_MODEL_FILE, {}) or {}
@@ -211,6 +226,8 @@ class Predictor:
                 self.last_t0 = latest
             elif latest is None:
                 self.state, self.detail = "waiting", "No radar frames yet"
+            elif self.state == "starting":     # restarted; the newest frame was already forecast
+                self.state, self.detail = "ok", None
             try:
                 pending = self.evaluate_matured()
             except Exception:
