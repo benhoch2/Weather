@@ -62,5 +62,5 @@ FETCH_INTERVAL = 120        # seconds between IMS list polls
 GAP_FILL_HOURS = 48         # how far back the live fetcher repairs gaps
 PREDICTION_RETENTION_DAYS = int(os.environ.get("WEATHER_PREDICTION_RETENTION_DAYS", 30))   # dry forecasts
 RAINY_RETENTION_DAYS = int(os.environ.get("WEATHER_RAINY_RETENTION_DAYS", 365))   # forecasts with rain in them
-KEEP_RAIN_PX = 20           # grid cells >= 0.5 mm/h (~100 km²), forecast or observed, to count as rainy
+KEEP_RAIN_PX = int(0.002 * GRID * GRID)   # 131 cells >= 0.5 mm/h (~600 km²): real rain, not radar clutter
 EXIT_NO_MODEL = 3           # predictor exit code: no trained model -> don't restart
