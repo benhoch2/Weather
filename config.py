@@ -19,6 +19,7 @@ EVAL_DIR = DATA_DIR / "eval"
 CONTROL_FILE = DATA_DIR / "control.json"      # viewer -> supervisor switches
 MODELS_DIR = Path(os.environ.get("WEATHER_MODELS_DIR", PROJECT_DIR / "models"))
 CURRENT_MODEL_FILE = MODELS_DIR / "current.json"
+PI_MODEL_FILE = MODELS_DIR / "pi_current.json"   # training PC: the checkpoint benh-pi should run
 
 # ── Timing / shapes ───────────────────────────────────────────────────────────
 STEP = 300                 # seconds between radar frames

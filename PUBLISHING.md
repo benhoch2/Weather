@@ -25,11 +25,29 @@ sudo cp deploy/rain.service /etc/systemd/system/rain.service
 sudo systemctl daemon-reload && sudo systemctl enable --now rain
 ```
 
-From the PC: `.venv\Scripts\python.exe push_model.py` copies the current Pi model over. The Pi's predictor picks
-it up within 30 seconds. The service keeps forecasts for 7 days (SD card), uses about 255 MB of RAM, and runs
+From the PC: `.venv\Scripts\python.exe push_model.py` copies the Pi model (`models/pi_current.json`) over. The
+Pi's predictor picks it up within 30 seconds and self-tests it. The service keeps forecasts for 7 days (SD card), uses about 255 MB of RAM, and runs
 at lower priority than the other apps.
 
 Code updates use the `deploy` skill (`.claude/deploy.json`): `git pull` + `systemctl restart rain`.
+
+## Learning (nightly retrain on the PC)
+
+Task Scheduler runs `retrain.py` on the PC every night at 03:00 (task "Rain nowcast retrain"; if the PC was
+off it runs at the next chance). Log: `data/retrain.log`.
+
+1. Downloads the past days' rainy frames from the IMS archive (the PC doesn't need to be on during the rain).
+2. Stops unless there were at least ~3 hours of new rain, so it does nothing in dry weeks.
+3. Fine-tunes the model the Pi runs (`models/pi_current.json`) and scores it against that model on the same
+   validation windows. It keeps the new one only if it's better.
+4. Pushes it with `push_model.py`. The ONNX file must pass a self-test on the PC (a synthetic storm must produce
+   rain), and the Pi's predictor self-tests it again. If the Pi rejects it, the previous model is restored.
+5. Copies the result to the Pi; the site's status strip shows it as "Learning".
+
+Windows Smart App Control can block PyTorch; the run then fails with that reason, and the site shows "failed".
+
+    schtasks /Run /TN "Rain nowcast retrain"      # run it now
+    .venv\Scripts\python.exe retrain.py --force   # retrain even without new rain
 
 ## Password
 

@@ -25,6 +25,7 @@ import config
 from common import local_str, setup_logging, write_json
 from dataset import Timeline, load_timeline
 from evaluate import evaluate_model, select_windows
+from forecaster import pointer_path, read_pointer
 from model import UNet, codes_to_log1p, current_model_path, device, export_onnx, load_checkpoint, save_checkpoint
 
 log = logging.getLogger("train")
@@ -75,7 +76,8 @@ def write_status(**kw) -> None:
 
 def train(epochs: int = 40, steps: int = 1000, batch: int = 16, lr: float = 1e-3, base: int = 48,
           patience: int = 6, val_windows: int = 600, init: Path | None = None, smoke: bool = False,
-          tl: Timeline | None = None, norm: str = "group", promote: bool = True, tag: str = "") -> dict:
+          tl: Timeline | None = None, norm: str = "group", promote: bool = True, tag: str = "",
+          pointer: Path = config.CURRENT_MODEL_FILE) -> dict:
     dev = device()
     if dev.type != "cuda":
         log.warning("CUDA not available - training on CPU will be very slow.")
@@ -155,15 +157,19 @@ def train(epochs: int = 40, steps: int = 1000, batch: int = 16, lr: float = 1e-3
         decision["onnx"] = onnx_path.name
         log.info("Exported %s", onnx_path.name)
     if promote and not smoke:
-        decision.update(promote_if_better(path, model, tl, val_starts))
+        decision.update(promote_if_better(path, model, tl, val_starts, pointer=pointer))
     write_status(state="done", **decision)
     return decision
 
 
-def promote_if_better(path: Path, model, tl: Timeline, val_starts: np.ndarray, margin: float = 0.002) -> dict:
-    """Score the current live model on the same windows; promote the new one if better."""
+def promote_if_better(path: Path, model, tl: Timeline, val_starts: np.ndarray, margin: float = 0.002,
+                      pointer: Path = config.CURRENT_MODEL_FILE) -> dict:
+    """Score the model named in `pointer` on the same windows; point it at the new one if better.
+
+    pointer = models/current.json (the PC's live model) or models/pi_current.json (benh-pi's).
+    """
     new_csi = evaluate_model(tl, val_starts, model).mean_csi()
-    cur_path = current_model_path()
+    cur_path = pointer_path(pointer)
     cur_csi = None
     if cur_path is not None:
         try:
@@ -176,7 +182,9 @@ def promote_if_better(path: Path, model, tl: Timeline, val_starts: np.ndarray, m
     log.info("Validation mean CSI: new %.4f vs current %s -> %s", new_csi,
              "none" if cur_csi is None else f"{cur_csi:.4f}", "PROMOTE" if promote else "keep current")
     if promote:
-        write_json(config.CURRENT_MODEL_FILE, {
+        prev = read_pointer(pointer) or {}
+        write_json(pointer, {
+            **{k: v for k, v in prev.items() if k.startswith("pushed")},   # what the Pi actually runs
             "file": path.name, "promoted_at": int(time.time()), "promoted_local": local_str(int(time.time())),
             "val_mean_csi": new_csi, "previous": cur_path.name if cur_path else None,
             "previous_val_mean_csi": cur_csi})

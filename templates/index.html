@@ -546,7 +546,14 @@ async function loadStatus() {
   else if (p) { const [c, t] = states[p.state] || ["", p.state]; out.push(chip(c, "Forecasts", t + (p.detail ? ` – ${p.detail}` : ""))); }
   if (s.model) out.push(chip("", "Model", `${s.model.file.replace(/\.pt$/, "").replace("nowcast_", "")} · val CSI ${fmt(s.model.val_mean_csi)}`));
   if (s.training && s.training.state === "training") out.push(chip("warn", "Training", `epoch ${s.training.epoch}/${s.training.epochs}`));
-  else if (s.retrain) out.push(chip("", "Retrain", `${s.retrain.result} ${s.retrain.last_run_local ? "· " + s.retrain.last_run_local.slice(5) : ""}`));
+  else if (s.retrain) {
+    const r = s.retrain, when = r.last_run_local ? " · " + r.last_run_local.slice(5, 16) : "";
+    const words = {skipped: ["", "no new rain to learn from"], running: ["warn", "learning…"],
+                   kept_current: ["", "no improvement, kept model"], failed: ["bad", "failed"],
+                   promoted: r.pushed_to_pi === false ? ["warn", "improved, not yet on the server"] : ["ok", "improved model"]};
+    const [c, t] = words[r.result] || ["", r.result];
+    out.push(chip(c, "Learning", t + when));
+  }
   out.push(`<button id="toggle">${enabled ? "Pause forecasts" : "Resume forecasts"}</button>`);
   $("status").innerHTML = out.join("");
   $("toggle").onclick = async () => {

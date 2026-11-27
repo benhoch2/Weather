@@ -17,20 +17,30 @@ import numpy as np
 import config
 
 
-def current_model_info() -> dict | None:
+def read_pointer(pointer: Path | None = None) -> dict | None:
+    """Contents of a model pointer file (default models/current.json)."""
     try:
-        return json.loads(config.CURRENT_MODEL_FILE.read_text())
+        return json.loads(Path(pointer or config.CURRENT_MODEL_FILE).read_text())
     except (OSError, ValueError):
         return None
 
 
-def current_model_path() -> Path | None:
-    """Path of the promoted model from models/current.json, or None."""
-    info = current_model_info()
+def current_model_info() -> dict | None:
+    return read_pointer(config.CURRENT_MODEL_FILE)
+
+
+def pointer_path(pointer: Path | None = None) -> Path | None:
+    """Model file named by a pointer file, or None if unset or missing."""
+    info = read_pointer(pointer)
     if not info or "file" not in info:
         return None
     p = config.MODELS_DIR / info["file"]
     return p if p.exists() else None
+
+
+def current_model_path() -> Path | None:
+    """Path of the promoted model from models/current.json, or None."""
+    return pointer_path(config.CURRENT_MODEL_FILE)
 
 
 def coord_channels(grid: int) -> np.ndarray:
