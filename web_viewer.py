@@ -301,6 +301,58 @@ def accuracy():
                   "recent": recent[:30], "offline": _latest_offline_eval()})
 
 
+_versions_cache: dict = {}
+
+
+def _model_versions() -> dict[str, dict]:
+    """Live record of each model version from the ledger (mean CSI over its rainy forecasts)."""
+    entries = _ledger_entries()
+    if _versions_cache.get("key") == _ledger_cache.get("key") and "versions" in _versions_cache:
+        return _versions_cache["versions"]
+    acc: dict[str, dict] = {}
+    for e in entries:
+        name = e.get("model") or "unknown"
+        v = acc.setdefault(name, {"model": name, "first_t0": e["t0"], "last_t0": e["t0"], "forecasts": 0, "rainy": 0,
+                                  "sum": dict.fromkeys(METHODS, 0.0), "n": dict.fromkeys(METHODS, 0)})
+        v["first_t0"], v["last_t0"] = min(v["first_t0"], e["t0"]), max(v["last_t0"], e["t0"])
+        v["forecasts"] += 1
+        if e.get("obs_rain_px", 0) < config.KEEP_RAIN_PX:
+            continue
+        v["rainy"] += 1
+        for m in METHODS:
+            if m in e["counts"]:
+                c = Scores.from_counts(e["counts"][m]).mean_csi()
+                if c is not None and np.isfinite(c):
+                    v["sum"][m] += c
+                    v["n"][m] += 1
+    versions = {}
+    for name, v in acc.items():
+        csi = {m: v["sum"][m] / v["n"][m] if v["n"][m] else None for m in METHODS}
+        versions[name] = {k: v[k] for k in ("model", "first_t0", "last_t0", "forecasts", "rainy")} | {
+            "csi": csi, "first_local": local_str(v["first_t0"]), "last_local": local_str(v["last_t0"])}
+    _versions_cache.update(key=_ledger_cache.get("key"), versions=versions)
+    return versions
+
+
+@app.route("/api/model-history")
+def model_history():
+    """Nightly learning runs (retrain_history.json, copied from the training PC) and every model
+    version that served forecasts, with its validation score and live record."""
+    hist = read_json(config.STATUS_DIR / "retrain_history.json", {}) or {}
+    info = hist.get("models") or {}
+    current = str((read_json(config.CURRENT_MODEL_FILE) or {}).get("file") or "").rsplit(".", 1)[0]
+    live = _model_versions()
+    versions = []
+    for name in set(live) | set(info) | ({current} if current else set()):
+        v = live.get(name) or {"model": name, "forecasts": 0, "rainy": 0, "csi": {}}
+        i = info.get(name) or {}
+        versions.append({**v, "val_mean_csi": i.get("val_mean_csi"), "promoted_local": i.get("promoted_local"),
+                         "note": i.get("note"), "current": name == current})
+    versions.sort(key=lambda v: v.get("first_t0") or float("inf"), reverse=True)
+    runs = sorted(hist.get("runs") or [], key=lambda r: r.get("last_run", 0), reverse=True)
+    return _json({"current": current, "versions": versions, "runs": runs})
+
+
 def _latest_offline_eval() -> dict | None:
     runs = sorted(config.EVAL_DIR.glob("*/summary.json"), key=lambda p: p.stat().st_mtime) if config.EVAL_DIR.exists() else []
     if not runs:

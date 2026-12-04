@@ -148,6 +148,20 @@
   .better { color: var(--ok); font-weight: 600; }
   .empty { padding: 24px; text-align: center; color: var(--text-3); }
 
+  /* model history */
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .tile { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+  .tile .l { font-size: 12px; color: var(--text-3); }
+  .tile .v { font-size: 20px; font-weight: 650; margin: 2px 0; font-variant-numeric: tabular-nums; }
+  .tile .s { font-size: 12px; color: var(--text-2); }
+  h3 { font-size: 13px; font-weight: 600; margin: 0 0 6px; }
+  .live-badge { font-size: 10.5px; font-weight: 650; padding: 1px 6px; border-radius: 4px; margin-left: 6px;
+                background: var(--accent); color: #fff; vertical-align: 1px; }
+  .note { font-size: 11.5px; color: var(--text-3); white-space: normal; max-width: 260px; }
+  .scroll-y { max-height: 340px; overflow-y: auto; }
+  #mh-versions td:nth-child(2), #mh-runs td:nth-child(-n+3) { white-space: nowrap; }
+  a.chip { text-decoration: none; cursor: pointer; } a.chip:hover { border-color: var(--text-3); }
+
   /* compare dialog */
   dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text);
            width: min(1180px, calc(100vw - 24px)); max-height: calc(100vh - 24px); padding: 14px; }
@@ -224,6 +238,20 @@
     <div class="grid2">
       <div><div class="key" id="key"></div><div class="chart" id="chart"></div><p class="small" id="acc-note"></p></div>
       <div><div class="table-wrap"><table id="acc-table" aria-label="Accuracy table"></table></div><p class="small" id="offline-note"></p></div>
+    </div>
+  </section>
+
+  <section class="card" id="model-history">
+    <div class="card-head"><h2>Model improvements</h2></div>
+    <p class="small" style="margin:-4px 0 10px">Every night at 03:00 the training PC checks for new rain. If at least ~3 hours of rain came in,
+      it retrains the model and swaps the new one in only if it scores better on 600 held-out one-hour forecasts from past rain
+      (<i>validation CSI</i>). The live columns show how each version actually did on real rain here.</p>
+    <div class="tiles" id="mh-tiles"></div>
+    <div class="grid2">
+      <div><h3>Model versions</h3><div class="table-wrap"><table id="mh-versions"></table></div>
+        <p class="small">Live CSI: mean over that version's rainy forecasts. Lead = model minus optical flow on the same forecasts,
+          a fairer comparison between versions than the raw CSI, which depends on how hard the weather was.</p></div>
+      <div><h3>Nightly learning</h3><div class="table-wrap scroll-y"><table id="mh-runs"></table></div></div>
     </div>
   </section>
 
@@ -536,7 +564,10 @@ function roundTop(x, y, w, h, r) {
 }
 
 // ── status strip ──
-function chip(state, label, value) { return `<span class="chip"><span class="dot ${state}"></span>${label} <b>${value}</b></span>`; }
+function chip(state, label, value, href) {
+  const tag = href ? "a" : "span", link = href ? ` href="${href}" title="Model history"` : "";
+  return `<${tag} class="chip"${link}><span class="dot ${state}"></span>${label} <b>${value}</b></${tag}>`;
+}
 async function loadStatus() {
   const s = await getJSON("/api/status");
   const out = [], f = s.fetcher;
@@ -557,7 +588,7 @@ async function loadStatus() {
                    kept_current: ["", "no improvement, kept model"], failed: ["bad", "failed"],
                    promoted: r.pushed_to_pi === false ? ["warn", "improved, not yet on the server"] : ["ok", "improved model"]};
     const [c, t] = words[r.result] || ["", r.result];
-    out.push(chip(c, "Learning", t + when));
+    out.push(chip(c, "Learning", t + when, "#model-history"));
   }
   out.push(`<button id="toggle">${enabled ? "Pause forecasts" : "Resume forecasts"}</button>`);
   $("status").innerHTML = out.join("");
@@ -646,6 +677,69 @@ function drawRecent() {
   $("recent").querySelectorAll("tr.clickable").forEach(tr => tr.onclick = () => openCompare(+tr.dataset.t0));
 }
 async function loadAccuracy() { acc = await getJSON(`/api/accuracy?days=${$("days").value}`); drawChart(); drawTable(); drawRecent(); }
+
+// ── model history ──
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const dayStr = local => local ? `${+local.slice(8, 10)} ${MONTHS[+local.slice(5, 7) - 1]}` : "—";   // "2026-12-01 03:06" -> "1 Dec"
+function versionName(stem) {           // nowcast_20261201_030558_pi -> "1 Dec 03:05"
+  const m = /(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)/.exec(stem || "");
+  return m ? `${+m[3]} ${MONTHS[+m[2] - 1]} ${m[4]}:${m[5]}` : (stem || "?");
+}
+const signed = (v, d = 3) => v === null || v === undefined ? "—" : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(d);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const leadOf = v => v.csi && v.csi.model != null && v.csi.optflow != null ? v.csi.model - v.csi.optflow : null;
+function rainHours(frames) {
+  if (frames === null || frames === undefined) return "—";
+  const h = frames * STEP_MIN / 60;
+  return h < 1 ? `${Math.round(h * 60)} min` : `${h < 10 ? h.toFixed(1) : Math.round(h)} h`;
+}
+async function loadHistory() {
+  const h = await getJSON("/api/model-history");
+  const runs = h.runs || [], versions = h.versions || [];          // both newest first
+  const trained = runs.filter(r => r.new_val_mean_csi != null), promoted = runs.filter(r => r.result === "promoted");
+  const cur = versions.find(v => v.current), withVal = versions.filter(v => v.val_mean_csi != null);
+  const firstVal = withVal.length ? withVal[withVal.length - 1] : null;
+  const prev = cur ? versions.slice(versions.indexOf(cur) + 1).find(v => leadOf(v) !== null && v.rainy >= 20) : null;
+
+  const tiles = [["Improvements", String(promoted.length),
+    `from ${trained.length} training night${trained.length === 1 ? "" : "s"} · ${runs.length} nights checked`]];
+  if (cur) {
+    tiles.push(["Live model", versionName(cur.model), `serving since ${dayStr(cur.first_local || cur.promoted_local)}`]);
+    const gain = firstVal && firstVal !== cur && cur.val_mean_csi != null ? cur.val_mean_csi / firstVal.val_mean_csi - 1 : null;
+    tiles.push(["Validation CSI", fmt(cur.val_mean_csi),
+      gain !== null ? `${signed(gain * 100, 1)}% vs ${versionName(firstVal.model)} (${fmt(firstVal.val_mean_csi)})` : "first trained version"]);
+    const l = leadOf(cur);
+    if (l !== null) tiles.push(["Live lead over optical flow", signed(l),
+      `CSI ${fmt(cur.csi.model)} vs ${fmt(cur.csi.optflow)} on ${cur.rainy} rainy forecasts` +
+      (prev ? ` · previous version ${signed(leadOf(prev))}` : "")]);
+  }
+  $("mh-tiles").innerHTML = tiles.map(([l, v, s]) =>
+    `<div class="tile"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
+
+  let t = `<thead><tr><th>Version</th><th>Served</th><th>Rainy</th><th>Val CSI</th><th>Live CSI</th><th>Flow</th><th>Lead</th></tr></thead><tbody>`;
+  versions.forEach(v => {
+    const l = leadOf(v), first = dayStr(v.first_local), last = dayStr(v.last_local);
+    const served = !v.first_local ? "not yet" : v.current ? `${first} – now` : first === last ? first : `${first} – ${last}`;
+    t += `<tr><td>${versionName(v.model)}${v.current ? '<span class="live-badge">LIVE</span>' : ""}` +
+         `${v.note ? `<div class="note">${esc(v.note)}</div>` : ""}</td><td>${served}</td><td>${v.rainy}</td>` +
+         `<td>${fmt(v.val_mean_csi)}</td><td>${fmt(v.csi.model)}</td><td>${fmt(v.csi.optflow)}</td>` +
+         `<td class="${l > 0 ? "better" : ""}">${signed(l)}</td></tr>`;
+  });
+  $("mh-versions").innerHTML = versions.length ? t + "</tbody>" : `<tbody><tr><td class="empty">No model versions yet.</td></tr></tbody>`;
+
+  const words = {promoted: ["better", "Improved ✓"], kept_current: ["", "Not better – kept"],
+                 skipped: ["", "Skipped – too little rain"], failed: ["", "Failed"], running: ["", "Running…"]};
+  let r = `<thead><tr><th>Night</th><th>Rain since last run</th><th>Result</th><th>New</th><th>Live</th><th>Change</th></tr></thead><tbody>`;
+  runs.forEach(x => {
+    let [cls, word] = words[x.result] || ["", x.result];
+    if (x.result === "promoted" && x.pushed_to_pi === false) word = "Improved – not on server yet";
+    const d = x.new_val_mean_csi != null && x.current_val_mean_csi != null ? x.new_val_mean_csi - x.current_val_mean_csi : null;
+    r += `<tr title="${esc(x.reason || x.push_error || "")}"><td>${dayStr(x.last_run_local)} ${(x.last_run_local || "").slice(11, 16)}</td>` +
+         `<td>${rainHours(x.new_rainy_frames)}</td><td class="${cls}">${word}</td><td>${fmt(x.new_val_mean_csi, 4)}</td>` +
+         `<td>${fmt(x.current_val_mean_csi, 4)}</td><td class="${d > 0.002 ? "better" : ""}">${signed(d, 4)}</td></tr>`;
+  });
+  $("mh-runs").innerHTML = runs.length ? r + "</tbody>" : `<tbody><tr><td class="empty">No learning runs recorded yet.</td></tr></tbody>`;
+}
 const qsDays = new URLSearchParams(location.search).get("days");
 if (qsDays && [...$("days").options].some(o => o.value === qsDays)) $("days").value = qsDays;
 $("days").onchange = loadAccuracy;
@@ -769,7 +863,7 @@ $("cmp").addEventListener("close", cmpStop);
 function safe(fn) { return () => fn().catch(e => console.error(e)); }
 if (point) { $("pt-input").value = `${point.lat}, ${point.lon}`; pinMain = L.marker([point.lat, point.lon], {icon: pinIcon}).addTo(map); }
 const qsAuto = new URLSearchParams(location.search);
-safe(loadStatus)(); safe(loadAccuracy)();
+safe(loadStatus)(); safe(loadAccuracy)(); safe(loadHistory)();
 loadLive().then(() => {
   if (qsAuto.get("frame") !== null) { player.userMoved = true; $("slider").value = Math.min(+qsAuto.get("frame"), player.frames.length - 1); showFrame(+$("slider").value); }
 }).catch(console.error);
@@ -777,7 +871,7 @@ if (qsAuto.get("pt")) { const c = parseCoords(qsAuto.get("pt")); if (c) setPoint
 if (qsAuto.get("compare") !== null) setTimeout(() => openCompare(), 800);
 setInterval(safe(loadStatus), 15000);
 setInterval(() => { safe(loadLive)(); safe(loadPoint)(); }, 60000);
-setInterval(safe(loadAccuracy), 300000);
+setInterval(() => { safe(loadAccuracy)(); safe(loadHistory)(); }, 300000);
 </script>
 </body>
 </html>

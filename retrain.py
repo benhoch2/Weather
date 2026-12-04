@@ -7,7 +7,8 @@ By default it improves the model benh-pi serves (models/pi_current.json):
 4. keeps the result only if it beats the Pi's current model on the same
    validation windows (train.promote_if_better), then pushes it to the Pi
    (push_model.push: self-tested here and on the Pi, rolled back on failure);
-5. copies data/status/retrain.json to the Pi so the site shows the outcome.
+5. copies data/status/retrain.json (latest outcome) and retrain_history.json
+   (every run, plus the models that went live) to the Pi for the site.
 
     python retrain.py                    # respects the new-data threshold
     python retrain.py --force            # retrain regardless
@@ -32,6 +33,9 @@ from radar_store import RadarStore, day_start, utc_day
 
 log = logging.getLogger("retrain")
 STATUS_FILE = config.STATUS_DIR / "retrain.json"
+HISTORY_FILE = config.STATUS_DIR / "retrain_history.json"   # {"runs": [...], "models": {stem: {...}}}
+HISTORY_KEYS = ("last_run", "last_run_local", "result", "reason", "new_rainy_frames", "checkpoint",
+                "new_val_mean_csi", "current_val_mean_csi", "pushed_to_pi", "push_error")
 MIN_NEW_RAINY_FRAMES = 36      # ~3 hours of rain
 
 
@@ -56,14 +60,29 @@ def log_to_file(path: str) -> None:
     root.addHandler(fh)
 
 
+def record_history(status: dict) -> None:
+    """Append a finished run (and a newly promoted model) to HISTORY_FILE."""
+    hist = read_json(HISTORY_FILE, {}) or {}
+    runs, models = hist.setdefault("runs", []), hist.setdefault("models", {})
+    runs.append({k: status[k] for k in HISTORY_KEYS if status.get(k) is not None})
+    if status.get("result") == "promoted" and status.get("checkpoint"):
+        models[status["checkpoint"].rsplit(".", 1)[0]] = {
+            "val_mean_csi": status.get("new_val_mean_csi"), "promoted_local": status["last_run_local"],
+            "previous_val_mean_csi": status.get("current_val_mean_csi")}
+    write_json(HISTORY_FILE, hist)
+
+
 def publish_status(status: dict) -> None:
-    """Best effort: show the outcome on the Pi's site (status strip)."""
+    """Best effort: show the outcome on the Pi's site (status strip and model history)."""
     write_json(STATUS_FILE, status)
+    if status.get("result") != "running" and status.get("target") == "pi":
+        record_history(status)
     try:
         from push_model import deploy_target, run
         target, path = deploy_target()
-        run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", str(STATUS_FILE),
-             f"{target}:{path}/data/status/retrain.json"])
+        files = [str(STATUS_FILE)] + ([str(HISTORY_FILE)] if HISTORY_FILE.exists() else [])
+        run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *files,
+             f"{target}:{path}/data/status/"])
     except Exception as e:
         log.warning("Could not copy the retrain status to the Pi: %s", e)
 
